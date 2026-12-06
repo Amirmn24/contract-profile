@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-build_contract_card.py   (v2)
+build_contract_card.py   (v3)
 
 Builds the Contract Card + Dashboard workbook from three sources:
 
     Contract_Profile.xlsx          Contract_Info (contract master) - kept untouched, only restyled
     Invoiceing_Status_Report.xlsx  sheet "Status"  -> copied into the sheet  'Invoice _Info'   (invoice level data)
     Financial_Dashboard.xlsx       payment-order export -> copied into the sheet 'Invoice_DB'
+
+v3: Treasury tile on the card, payments converted at the rate of the payment date, dashboard split by
+    contract type (DCC / OPEX), QCRFS revenue vs entitlement (sheet Revenue), monthly invoiced / paid
+    vs budget and contract ceiling chart on every card (sheet Budget).
 
 Usage
     python build_contract_card.py Contract_Profile.xlsx --status Invoiceing_Status_Report.xlsx \
@@ -34,7 +38,8 @@ from openpyxl.chart import BarChart, DoughnutChart, LineChart, Reference
 from openpyxl.chart.series import DataPoint
 from openpyxl.chart.text import RichText, Text
 from openpyxl.chart.title import Title
-from openpyxl.comments import Comment
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
 from openpyxl.drawing.text import CharacterProperties, Paragraph, ParagraphProperties, RegularTextRun
 from openpyxl.formatting.rule import DataBarRule, FormulaRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -49,12 +54,13 @@ SH_CARD, SH_DASH, SH_CI, SH_DBK = "Contract Card", "Dashboard", "Contract_Info",
 SH_INV, SH_DB, SH_AM, SH_SET, SH_GUIDE = "Invoice _Info", "Invoice_DB", "Amendments", "Settings", "Guide"
 SH_CALC, SH_STG, SH_STI, SH_MST = "Calc", "Stage", "StageI", "Master"
 SH_RATES = "Rates"
+SH_REV, SH_BUD = "Revenue", "Budget"
 
 CONTRACT_HEADERS = {
     "no": ["Contract_No."], "name": ["Contract_Name"], "contractor": ["Contractor"], "type": ["Contract Type"],
     "ccy": ["Currency"], "amt": ["Contract_Amount"], "usd": ["USD_Equvalent", "USD_Equivalent"],
     "sign": ["Contract_Signing _Date", "Contract_Signing_Date"], "pfin": ["Finish_Date"],
-    "cfin": ["Calculated_Finish_Date"], "status": ["Status"], "phys": ["WBS Progress%"],
+    "cfin": ["Calculated_Finish_Date"], "status": ["Status"], "phys": ["WBS Progress%"], "cls": ["DCC/OPEX"],
     "wp1": ["Work package-Contracting sterategy", "Work package-Contracting strategy"],
     "wp2": ["Work package-IFS S4"], "wp3": ["Work package-pedram-ifs"],
 }
@@ -84,6 +90,13 @@ DB_HEADER_SCAN = 12
 CAP_M = 400          # contracts (Contract_Info + extra contracts found only in Invoice _Info)
 CAP_I = 2000         # rows of Invoice _Info
 CAP_ROWS = 200       # rows listed on the card
+CAP_REV = 120        # months on the Revenue sheet
+CAP_BR = 250         # contract rows on the Budget sheet
+CAP_BM = 96          # month columns on the Budget sheet
+CAP_BUD = 3000       # rows on the Budget sheet
+CLASSES = ("DCC", "OPEX")
+N_CH = 48            # months shown on the card chart
+N_RV = 36            # months shown on the dashboard revenue chart
 RATE_DEFAULTS = {"IRR": 1}
 
 # invoice-level sheet ('Invoice _Info' = report sheet "Status"): fixed layout, defined once here
@@ -456,7 +469,6 @@ def style_invoice_sheet(ws, last):
         sty(ws[a], font=fnt(10, True, DEEP), fl=SOFT, al=A_CN, border=Border(top=ind, bottom=ind, left=ind))
     for a in ("AB1", "AB2"):
         sty(ws[a], font=fnt(10, False, INDIGO), fl=SOFT, al=A_R, border=Border(top=ind, bottom=ind), nf="#,##0")
-        ws[a].comment = Comment("Exchange rate (IRR per 1 unit) used for every USD conversion in this workbook.", "Contract Card")
     sty(ws["AC1"], font=fnt(9, False, MUTED), al=A_R, border=Border(top=ind, bottom=ind, right=ind), nf="#,##0")
     sty(ws["AC2"], font=fnt(9), border=Border(bottom=ind, right=ind), fl=SOFT)
     ws.freeze_panes = "D3"
@@ -586,7 +598,6 @@ def restyle_database(ws):
     for r in range(2, last + 1):          # Remaining Budget is an input column: filled by hand later
         ws.cell(r, 12).value = None
         sty(ws.cell(r, 12), font=fnt(10, color=INDIGO), fl=SOFT, al=A_R, border=Border(bottom=hair), nf='#,##0;(#,##0);"-"')
-    ws["L1"].comment = Comment("Input column: type the remaining budget of each contract here. The Contract Card reads it from this column.", "Contract Card")
     ws.freeze_panes = "C2"
     return last
 
@@ -651,19 +662,37 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
             k = s_.cell(r, 16).value
             if k:
                 old_in[str(k)] = [s_.cell(r, c).value for c in range(17, 20)]
-    for n in (SH_CARD, SH_DASH, SH_SET, SH_CALC, SH_STG, SH_STI, SH_MST, SH_GUIDE, SH_AM):
+    old_rev, old_bud = {}, {}
+    if SH_REV in wb.sheetnames:
+        o_ = wb[SH_REV]
+        for r in range(4, 4 + CAP_REV + 60):
+            d_ = o_.cell(r, 1).value
+            vals_ = [o_.cell(r, c).value for c in (2, 3, 4)]
+            if isinstance(d_, datetime.datetime) and any(isinstance(v, (int, float)) for v in vals_):
+                old_rev[(d_.year, d_.month)] = vals_
+    if SH_BUD in wb.sheetnames:
+        o_ = wb[SH_BUD]
+        hd_ = {c: o_.cell(3, c).value for c in range(3, 3 + 240)}
+        for r in range(4, 4 + CAP_BR + 100):
+            k_ = o_.cell(r, 1).value
+            if k_ in (None, ""):
+                continue
+            old_bud[str(k_).strip()] = {(d_.year, d_.month): o_.cell(r, c).value for c, d_ in hd_.items()
+                                        if isinstance(d_, datetime.datetime) and isinstance(o_.cell(r, c).value, (int, float))}
+    for n in (SH_CARD, SH_DASH, SH_SET, SH_CALC, SH_STG, SH_STI, SH_MST, SH_GUIDE, SH_AM, SH_REV, SH_BUD):
         if n in wb.sheetnames:
             wb.remove(wb[n])
     card, dash, wsS, wsG = (wb.create_sheet(n) for n in (SH_CARD, SH_DASH, SH_SET, SH_GUIDE))
     wsA, amend_last = load_amend_sheet(wb, amend_path)
+    wsR, wsB = wb.create_sheet(SH_REV), wb.create_sheet(SH_BUD)
     calc, stg, sti, mst = (wb.create_sheet(n) for n in (SH_CALC, SH_STG, SH_STI, SH_MST))
-    for ws in (card, dash, wsS, wsG, wsA):
+    for ws in (card, dash, wsS, wsG, wsA, wsR, wsB):
         ws.sheet_view.showGridLines = False
     card.sheet_properties.tabColor, dash.sheet_properties.tabColor = INDIGO, PURPLE
-    wsS.sheet_properties.tabColor = wsG.sheet_properties.tabColor = "F59E0B"
+    wsS.sheet_properties.tabColor = wsG.sheet_properties.tabColor = wsR.sheet_properties.tabColor = wsB.sheet_properties.tabColor = "F59E0B"
     for ws in (calc, stg, sti, mst):
         ws.sheet_state = "hidden"
-    order = [SH_DASH, SH_CARD, SH_CI, SH_DBK, SH_INV, SH_DB, SH_RATES, SH_AM, SH_SET, SH_GUIDE, SH_CALC, SH_STG, SH_STI, SH_MST]
+    order = [SH_DASH, SH_CARD, SH_CI, SH_DBK, SH_INV, SH_DB, SH_RATES, SH_AM, SH_BUD, SH_REV, SH_SET, SH_GUIDE, SH_CALC, SH_STG, SH_STI, SH_MST]
     wb._sheets = [wb[n] for n in order if n in wb.sheetnames] + [w for w in wb._sheets if w.title not in order]
 
     style_invoice_sheet(wb[SH_INV], inv_last)
@@ -689,7 +718,7 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         return f"{q}${col}${first}:INDEX({q}${col}${first}:${col}${first + 20000},{lasts[ref]})"
 
     # ---------------- Settings ---------------- #
-    style_title_bar(wsS, "Settings", 1, 22)
+    style_title_bar(wsS, "Settings", 1, 25)
     blocks = [(1, 2, "Payment orders: column mapping", ["Source field", "Header in " + SH_DB]),
               (4, 5, "General", ["Setting", "Value"]),
               (7, 8, "Review stage to label", ["Review stage (source)", "Status label"]),
@@ -697,7 +726,8 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
               (13, 14, "Payment-order currency to rate label", ["Currency code", "Column in Rates"]),
               (16, 19, "Contract inputs (not available in the data sheets)",
                ["Contract No", "Payment on account", "Original price (only if not in Contract_Info / Database)", "Remark"]),
-              (21, 22, "Data checks", ["Check", "Rows"])]
+              (21, 22, "Data checks", ["Check", "Rows"]),
+              (24, 25, "Contract status list (Dashboard)", ["Status in Contract_Info", "Contracts"])]
     for c1, c2, title, heads in blocks:
         merge(wsS, f"{CL(c1)}2:{CL(c2)}2", title, font=fnt(11, True, DEEP), al=A_L, border=Border(bottom=ind))
         for i, h in enumerate(heads):
@@ -727,12 +757,9 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
     dvc = DataValidation(type="list", formula1='"No,Yes"', allow_blank=False)
     wsS.add_data_validation(dvc)
     dvc.add("E11")
-    wsS["E11"].comment = Comment("No (default): only time extensions of type 'Amend' move the finish date. A time extension written as a Variation (e.g. 'estimated duration of this variation') is not counted. Yes: count them too.", "Contract Card")
     for dv_, a_ in ((dvr, "E7"), (dvu, "E8")):
         wsS.add_data_validation(dv_)
         dv_.add(a_)
-    wsS["E7"].comment = Comment("Transaction date: every invoice / order is converted with the rate of the quarter of its own date (dates outside the Rates table use the first or last quarter). As-of date: everything is converted with the rate of the quarter of the as-of date.", "Contract Card")
-    wsS["E8"].comment = Comment("All USD figures are expressed at this rate column of the Rates sheet.", "Contract Card")
     for i, st in enumerate(stages):
         inp(wsS.cell(S_FIRST + i, 7, st), al=A_L)
         inp(wsS.cell(S_FIRST + i, 8, STAGE_LABELS.get(st, "Other")))
@@ -784,17 +811,80 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         for c, k in ((17, "onacc"), (18, "price"), (19, "remark")):
             if v.get(k) not in (None, ""):
                 wsS.cell(r, c, v[k])
+    stat_cnt = collections.Counter(txt(ci.cell(r, CC["status"]).value) for r in ci_nos.values()) if CC.get("status") else {}
+    stat_list = [k for k, _v in sorted(stat_cnt.items(), key=lambda kv: -kv[1]) if k][:8] or ["Inprogress", "Closed"]
+    for i in range(8):
+        inp(wsS.cell(S_FIRST + i, 24, stat_list[i] if i < len(stat_list) else None), al=A_L)
+        plain(wsS.cell(S_FIRST + i, 25, f'=IF(X{S_FIRST + i}="","",COUNTIF(t_Status,X{S_FIRST + i}))'), True, A_C)
     for col, w in {"A": 24, "B": 34, "C": 3, "D": 34, "E": 12, "F": 3, "G": 22, "H": 14, "I": 3, "J": 16, "K": 22, "L": 3,
-                   "M": 14, "N": 16, "O": 3, "P": 20, "Q": 19, "R": 26, "S": 44, "T": 3, "U": 56, "V": 10}.items():
+                   "M": 14, "N": 16, "O": 3, "P": 20, "Q": 19, "R": 26, "S": 44, "T": 3, "U": 56, "V": 10, "W": 3, "X": 26, "Y": 12}.items():
         wsS.column_dimensions[col].width = w
     wsS.freeze_panes = "A4"
 
     style_amend_sheet(wsA, amend_last)
 
+    # ---------------- Revenue (QCRFS / entitlement / production) and Budget: input sheets ---------------- #
+    sign_years = [ci.cell(r, CC["sign"]).value.year for r in ci_nos.values()
+                  if CC.get("sign") and isinstance(ci.cell(r, CC["sign"]).value, datetime.datetime)]
+    y0 = min(sign_years) if sign_years else datetime.date.today().year - 3
+    mon = lambda i: datetime.datetime(y0 + i // 12, i % 12 + 1, 1)
+    REV_FIRST, BUD_FIRST = 4, 4
+    style_title_bar(wsR, "Revenue and production (monthly, USD)", 1, 5)
+    for i, h in enumerate(["Month", "QCRFS revenue (USD)", "Entitlement (USD)", "Production (bbl)", "QCRFS - entitlement"]):
+        wsR.cell(3, 1 + i, h)
+    style_header_row(wsR, 3, 1, 5, 34)
+    for i in range(CAP_REV):
+        r = REV_FIRST + i
+        d_ = mon(i)
+        wsR.cell(r, 1, d_)
+        sty(wsR.cell(r, 1), font=fnt(10, True, DEEP), al=A_CN, border=Border(bottom=hair), nf="mmm-yy")
+        for c_ in (2, 3, 4):
+            v_ = old_rev.get((d_.year, d_.month), [None] * 3)[c_ - 2]
+            wsR.cell(r, c_, v_)
+            sty(wsR.cell(r, c_), font=fnt(10, color=INDIGO), fl=SOFT, al=A_R, border=Border(bottom=hair), nf='#,##0;(#,##0);"-"')
+        wsR.cell(r, 5, f'=IF(AND(ISNUMBER(B{r}),ISNUMBER(C{r})),B{r}-C{r},"")')
+        sty(wsR.cell(r, 5), font=fnt(10), al=A_R, border=Border(bottom=hair), nf='#,##0;(#,##0);"-"')
+    for col, w in {"A": 12, "B": 24, "C": 24, "D": 20, "E": 22}.items():
+        wsR.column_dimensions[col].width = w
+    wsR.freeze_panes = "B4"
+    REV_LAST = REV_FIRST + CAP_REV - 1
+
+    bud_nos = sorted(set(ci_nos) | set(old_bud))
+    style_title_bar(wsB, "Budget (monthly budget per contract, USD)", 1, 2 + CAP_BM)
+    wsB.cell(3, 1, "Contract No")
+    wsB.cell(3, 2, "Contractor")
+    for j in range(CAP_BM):
+        wsB.cell(3, 3 + j, mon(j))
+    style_header_row(wsB, 3, 1, 2 + CAP_BM, 34)
+    for j in range(CAP_BM):
+        wsB.cell(3, 3 + j).number_format = "mmm-yy"
+        wsB.column_dimensions[CL(3 + j)].width = 13
+    wsB.column_dimensions["A"].width = 20
+    wsB.column_dimensions["B"].width = 36
+    bud_idx = {(mon(j).year, mon(j).month): 3 + j for j in range(CAP_BM)}
+    for i in range(CAP_BR):
+        r = BUD_FIRST + i
+        no_ = bud_nos[i] if i < len(bud_nos) else None
+        sty(wsB.cell(r, 1, no_), font=fnt(10, True, INDIGO), fl=SOFT, al=A_LN, border=Border(bottom=hair))
+        wsB.cell(r, 2, f'=IF(A{r}="","",IFERROR(INDEX(m_Ctr,MATCH(A{r},m_No,0))&"",""))')
+        sty(wsB.cell(r, 2), font=fnt(10, color=MUTED), al=A_LN, border=Border(bottom=hair))
+        for j in range(CAP_BM):
+            c = wsB.cell(r, 3 + j)
+            sty(c, font=fnt(10, color=INDIGO), fl=SOFT, al=A_R, border=Border(bottom=hair), nf='#,##0;(#,##0);"-"')
+        for (y_, m_), v_ in old_bud.get(str(no_), {}).items():
+            if (y_, m_) in bud_idx:
+                wsB.cell(r, bud_idx[(y_, m_)], v_)
+    dvb = DataValidation(type="list", formula1="m_NoList", allow_blank=True, errorStyle="warning")
+    wsB.add_data_validation(dvb)
+    dvb.add(f"A{BUD_FIRST}:A{BUD_FIRST + CAP_BR - 1}")
+    wsB.freeze_panes = "C4"
+    BUD_LAST = BUD_FIRST + CAP_BR - 1
+    BUD_LASTC = CL(2 + CAP_BM)
+
     # ---------------- names ---------------- #
     for n, k in (("c_No", "no"), ("c_Name", "name"), ("c_Contractor", "contractor"), ("c_Type", "type"), ("c_Ccy", "ccy"),
                  ("c_Amt", "amt"), ("c_Usd", "usd"), ("c_Sign", "sign"), ("c_PFin", "pfin"), ("c_CFin", "cfin"),
-                 ("c_Status", "status"), ("c_Phys", "phys"), ("c_Wp1", "wp1"), ("c_Wp2", "wp2"), ("c_Wp3", "wp3")):
+                 ("c_Status", "status"), ("c_Cls", "cls"), ("c_Phys", "phys"), ("c_Wp1", "wp1"), ("c_Wp2", "wp2"), ("c_Wp3", "wp3")):
         name(n, dyn(SH_CI, CL(CC[k]), cfirst, CL(CC["no"])) if CC.get(k) else "Calc!$ZZ$1")
     for n, col in INV_COLS.items():
         name("i_" + n, dyn(SH_INV, col, INV_FIRST, INV_COLS["Ctr"]))
@@ -830,8 +920,16 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
                    ("db_Orig", "H"), ("db_Remain", "L")):
         name(n, dyn(SH_DBK, col, 2, "D") if dbk_last else "Calc!$ZZ$1")
     for n, col in (("am_No", "B"), ("am_Kind", "R"), ("am_ValCC", "S"), ("am_Usd", "T"), ("am_Mon", "U"), ("am_Day", "V"), ("am_Cnt", "W"),
-                   ("am_Type", "D"), ("am_Unit", "J")):
+                   ("am_Type", "D"), ("am_Unit", "J"), ("am_Date", "F")):
         name(n, dyn(SH_AM, col, 2, "B"))
+    name("rev_M", f"{SH_REV}!$A${REV_FIRST}:$A${REV_LAST}")
+    name("rev_Q", f"{SH_REV}!$B${REV_FIRST}:$B${REV_LAST}")
+    name("rev_E", f"{SH_REV}!$C${REV_FIRST}:$C${REV_LAST}")
+    name("rev_P", f"{SH_REV}!$D${REV_FIRST}:$D${REV_LAST}")
+    name("bud_No", f"{SH_BUD}!$A${BUD_FIRST}:$A${BUD_LAST}")
+    name("bud_Hdr", f"{SH_BUD}!$C$3:${BUD_LASTC}$3")
+    name("bud_Grid", f"{SH_BUD}!$C${BUD_FIRST}:${BUD_LASTC}${BUD_LAST}")
+    name("st_List", f"Settings!$X${S_FIRST}:$X${S_FIRST + 7}")
     name("n_con", "Calc!$B$1")
     name("n_inv", "Calc!$C$1")
     name("n_src", "Calc!$P$1")
@@ -843,7 +941,7 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
     MN = ["j", "no", "src", "r1", "name", "ctr", "stscope", "wp1", "wp2", "wp3", "scope", "type", "lbl", "rl", "code", "irr", "facr", "facci", "fac",
           "orig", "amend", "commit", "orig_u", "amend_u", "totinv", "appr", "payinv", "payadv", "payoa", "totpay", "unpaid",
           "treas", "ret", "sso", "gpg", "retu", "sso_u", "gpg_u", "retu_u", "outst", "ninv", "nappr", "remain", "commit_u", "inv_u", "appr_u", "pay_u", "unpaid_u", "treas_u",
-          "outst_u", "remain_u", "dbr", "dno", "dfl", "dcum", "sign", "pfin", "cfin", "fin0", "fin", "tmon", "tday", "status", "phys", "finp",
+          "outst_u", "remain_u", "cls", "ntr", "dbr", "dno", "dfl", "dcum", "sign", "pfin", "cfin", "fin0", "fin", "tmon", "tday", "status", "phys", "finp",
           "remark", "isf", "cum1", "raw1", "fin1", "fl", "cum2", "raw2", "fin2", "rk"]
     MC = {n: CL(1 + i) for i, n in enumerate(MN)}
     for n, c in MC.items():
@@ -852,7 +950,7 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
           "TotInv": "totinv", "Appr": "appr", "PayInv": "payinv", "TotPay": "totpay", "Unpaid": "unpaid", "Remain": "remain",
           "InvU": "inv_u", "ApprU": "appr_u", "PayU": "pay_u", "UnpaidU": "unpaid_u", "TreasU": "treas_u", "Status": "status",
           "Phys": "phys", "FinP": "finp", "NInv": "ninv", "Fac": "fac", "FacCI": "facci", "Sso": "sso", "Gpg": "gpg", "RetU": "retu",
-          "SsoU": "sso_u", "GpgU": "gpg_u", "OutstU": "outst_u", "Amend": "amend", "Rk": "rk", "Raw1": "raw1", "Fin1": "fin1", "Fin2": "fin2"}
+          "SsoU": "sso_u", "GpgU": "gpg_u", "OutstU": "outst_u", "Cls": "cls", "CommitU": "commit_u", "Ntr": "ntr", "Amend": "amend", "Rk": "rk", "Raw1": "raw1", "Fin1": "fin1", "Fin2": "fin2"}
     M0, M1 = 3, 2 + CAP_M
     for n, k in TN.items():
         name("t_" + n, f"Master!${MC[k]}${M0}:${MC[k]}${M1}")
@@ -862,7 +960,8 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
 
     # ---------------- StageI: one row per Invoice _Info row ---------------- #
     IC = {n: CL(1 + i) for i, n in enumerate(["i", "v", "ctr", "eff", "rl", "dt", "q", "fr", "cfc", "fac", "adv", "inv_u", "pay_u", "gr_u",
-                                                "st", "tr_u", "appr_u", "first", "ext", "extcum", "bad", "sel", "cum"])}
+                                                "st", "tr_u", "appr_u", "first", "ext", "extcum", "bad", "sel", "cum",
+                                                "pdt", "pq", "pfac", "unp_u", "cd", "cm", "pm"])}
     for n, c in IC.items():
         sti[f"{c}1"] = n
     IR = lambda n: f"StageI!${IC[n]}$2:${IC[n]}${CAP_I + 1}"
@@ -887,12 +986,24 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         sti[f("fac")] = f'=IF({f("cfc")}>0,{f("cfc")},{f("fr")})'
         sti[f("adv")] = f'=IF({V}=0,0,IF(TRIM({ix("i_Inv")}&"")="Advance",1,0))'
         sti[f("inv_u")] = f'=IF({V}=0,0,IF({ix("i_Date")}="WPA",0,N({ix("i_NetVat")})*{f("fac")}))'
-        sti[f("pay_u")] = f'=IF({V}=0,0,N({ix("i_Pay")})*{f("fac")})'
+        # payments: date of the payment (advance date / date of last payment; if the report has none, the invoice date),
+        # converted with the rate of the quarter of that date
+        sti[f("pdt")] = (f'=IF({V}=0,"",IF({f("adv")}=1,IF(ISNUMBER({ix("i_AdvDate")}),{ix("i_AdvDate")},IF(ISNUMBER({ix("i_LastDate")}),{ix("i_LastDate")},'
+                         f'IF(ISNUMBER({ix("i_Date")}),{ix("i_Date")},""))),IF(ISNUMBER({ix("i_LastDate")}),{ix("i_LastDate")},IF(ISNUMBER({ix("i_Date")}),{ix("i_Date")},""))))')
+        sti[f("pq")] = f'=IF({V}=0,1,IFERROR(MATCH(IF(RateMode="As-of date",Calc!$B$6,IF(ISNUMBER({f("pdt")}),{f("pdt")},Calc!$B$6)),rt_Start,1),1))'
+        sti[f("pfac")] = (f'=IF(OR({V}=0,{f("rl")}=""),0,IF(AND(RateMode<>"As-of date",ISNUMBER({f("pdt")}),{f("cfc")}>0,{f("pdt")}<MIN(rt_Start)),{f("cfc")},'
+                          f'IF({rl1}="€",IFERROR(INDEX(RT,{f("pq")},MATCH("€ to $",RTH,0)),0),'
+                          f'IF({rl1}="$",1,IFERROR(1/INDEX(RT,{f("pq")},MATCH(USDBasis,RTH,0)),0)))))')
+        sti[f("pay_u")] = f'=IF({V}=0,0,N({ix("i_Pay")})*{f("pfac")})'
+        sti[f("unp_u")] = f'=IF(OR({V}=0,{f("adv")}=1),0,(IF({ix("i_Date")}="WPA",0,N({ix("i_NetVat")}))-N({ix("i_Pay")}))*{f("fac")})'
+        sti[f("cd")] = f'=IF({V}=0,"",IF(ISNUMBER({ix("i_Date")}),{ix("i_Date")},IF(ISNUMBER({ix("i_Period")}),{ix("i_Period")},"")))'
+        sti[f("cm")] = f'=IF({f("cd")}="","",DATE(YEAR({f("cd")}),MONTH({f("cd")}),1))'
+        sti[f("pm")] = f'=IF({f("pdt")}="","",DATE(YEAR({f("pdt")}),MONTH({f("pdt")}),1))'
         sti[f("gr_u")] = f'=IF({V}=0,0,N({ix("i_Gross")})*{f("fac")})'
         p = f'TRIM({ix("i_St")}&"")'
         sti[f("st")] = (f'=IF({V}=0,"",IF(UPPER({p})="PAID","Paid",IF(UPPER(LEFT({p},8))="TREASURY","Treasury",'
                         f'IF(UPPER(LEFT({p},7))="FINANCE","Finance","Other"))))')
-        sti[f("tr_u")] = f'=IF({f("st")}="Treasury",{f("inv_u")}+{f("adv")}*{f("gr_u")}-{f("pay_u")},0)'
+        sti[f("tr_u")] = f'=IF({f("st")}="Treasury",(N({ix("i_NetVat")})+{f("adv")}*N({ix("i_Gross")})-N({ix("i_Pay")}))*{f("fac")},0)'
         sti[f("appr_u")] = f'=IF({f("st")}="Other",0,{f("inv_u")})'
         sti[f("first")] = f'=IF(AND({V}=1,{f("ctr")}<>"",{f("ctr")}<>"0"),IF(COUNTIF(${IC["ctr"]}$2:{f("ctr")},{f("ctr")})=1,1,0),0)'
         sti[f("ext")] = f'=IF({f("first")}=1,IF(OR(ISNUMBER(MATCH({f("ctr")},c_No,0)),ISNUMBER(MATCH({f("ctr")},db_No,0))),0,1),0)'
@@ -947,8 +1058,8 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         stg[f("usd")] = (f'{v0}IFERROR(IF(AND({f("cf")}>0,{f("ccy")}={f("cc")}),{f("amt")}*{f("cf")},IF({f("amt")}=0,{f("irr")}/{USD_AT(f("qd"))},IF({f("ccy")}="USD",{f("amt")},'
                          f'IF({f("ccy")}="EUR",{f("amt")}*{cr(f("qd"))},IF({f("ccy")}="AED",{f("amt")}/3.6725,{f("irr")}/{USD_AT(f("qd"))}))))),0))')
         stg[f("pirr")] = f'{v0}{f("paid")}*{IRATE(f("pccy"), f("qp"))})'
-        stg[f("pusd")] = (f'{v0}IFERROR(IF({f("paid")}=0,0,IF(AND({f("cf")}>0,{f("pccy")}={f("cc")}),{f("paid")}*{f("cf")},IF({f("pccy")}="USD",{f("paid")},IF({f("pccy")}="EUR",{f("paid")}*{cr(f("qp"))},'
-                          f'IF({f("pccy")}="AED",{f("paid")}/3.6725,{f("pirr")}/{USD_AT(f("qp"))}))))),0))')
+        stg[f("pusd")] = (f'{v0}IFERROR(IF({f("paid")}=0,0,IF({f("pccy")}="USD",{f("paid")},IF({f("pccy")}="EUR",{f("paid")}*{cr(f("qp"))},'
+                          f'IF({f("pccy")}="AED",{f("paid")}/3.6725,{f("pirr")}/{USD_AT(f("qp"))})))),0))')
         stg[f("ua")] = f'{v0}{f("usd")}*{f("fa")})'
         lk = f'AND(LEFT({f("rawk")},2)="SO",MID({f("rawk")},3,1)="-",MID({f("rawk")},7,1)="-")'
         stg[f("ofirst")] = (f'=IF({f("v")}=0,0,IF(AND({lk},ISNA(MATCH({f("rawk")},c_No,0)),ISNA(MATCH({f("rawk")},db_No,0)),'
@@ -1041,7 +1152,9 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         mst[m("inv_u")] = G(f'SUMIFS({IR("inv_u")},{IR("ctr")},{no})')
         mst[m("appr_u")] = G(f'SUMIFS({IR("appr_u")},{IR("ctr")},{no})')
         mst[m("pay_u")] = G(f'SUMIFS({IR("pay_u")},{IR("ctr")},{no})+{m("payoa")}*{m("fac")}')
-        mst[m("unpaid_u")] = G(f'MAX(0,{m("inv_u")}-SUMIFS({IR("pay_u")},{IR("ctr")},{no},{IR("adv")},0)-{m("payoa")}*{m("fac")})')
+        mst[m("unpaid_u")] = G(f'MAX(0,SUMIFS({IR("unp_u")},{IR("ctr")},{no})-{m("payoa")}*{m("fac")})')
+        mst[m("cls")] = f'=IF({m("src")}="CI",IFERROR(UPPER(TRIM(INDEX(c_Cls,{m("j")})&"")),""),"")'
+        mst[m("ntr")] = G(f'COUNTIFS(i_Ctr,{no},i_St,"Treasury*")')
         mst[m("treas_u")] = G(f'SUMIFS({IR("tr_u")},{IR("ctr")},{no})')
         mst[m("outst_u")] = G(f'{m("unpaid_u")}+{m("retu_u")}')
         mst[m("remain_u")] = G(f'IF({m("remain")}="","",{m("remain")}*{m("fac")})')
@@ -1129,7 +1242,10 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
                              ("fin0", "Original finish date", "fin0", NF_DATE), ("tmon", "Months added", "tmon", "0"), ("tday", "Days added", "tday", "0"),
                              ("sign", "Signing date", "sign", NF_DATE),
                              ("pfin", "Planned finish", "pfin", NF_DATE), ("fin", "Finish date used", "fin", NF_DATE),
-                             ("remark", "Remark", "remark", None)):
+                             ("remark", "Remark", "remark", None),
+                             ("orig_u", "Original price USD", "orig_u", "#,##0"), ("fac", "USD per unit of contract currency", "fac", "0.0000000"),
+                             ("cls", "DCC / OPEX", "cls", None), ("ntr", "Invoices in Treasury", "ntr", "0"),
+                             ("treas_u", "In Treasury USD", "treas_u", "#,##0")):
         put(k_, lab, f'=IF({L("idx")}>0,INDEX(Master!${MC[col]}${M0}:${MC[col]}${M1},{L("idx")}),"")', nf)
     put("lastd", "Last payment date (payment orders)", f'=IF({L("sel")}="",0,SUMPRODUCT(MAX(({SR("key")}={L("sel")})*{SR("pdn")})))', NF_DATE)
     put("lasta", "Last payment amount USD", f'=IF({L("lastd")}>0,SUMIFS({SR("pusd")},{SR("key")},{L("sel")},{SR("pdn")},{L("lastd")}),0)', "#,##0")
@@ -1222,7 +1338,7 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         calc[f"{TOPC['val']}{r}"] = f'=IFERROR(IF(LARGE({rk},{i})>0,INDEX(t_InvU,{pos}),0),0)'
     # tiles
     put("g_inv", "Orders: invoiced (USD)", f'=SUM({SR("ua")})', "#,##0")
-    put("g_paid", "Orders: paid (USD)", f'=SUMIFS({SR("ua")},{SR("st")},"Paid")', "#,##0")
+    put("g_paid", "Orders: paid (USD, rate of the payment date)", f'=SUMIFS({SR("pusd")},{SR("st")},"Paid")', "#,##0")
     put("g_unpaid", "Orders: unpaid (USD)", f'=SUMIFS({SR("ua")},{SR("st")},"<>Paid")', "#,##0")
     put("g_oth", "Orders: not linked (USD)", f'=SUMIFS({SR("ua")},{SR("ctr")},"Others")', "#,##0")
     put("g_n", "Payment orders", "=n_src", "0")
@@ -1238,6 +1354,162 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
     put("s_ncon", "Contracts with invoices", '=COUNTIF(t_NInv,">0")', "0")
     put("s_ninv", "Invoices (excl. advances)", "=SUM(t_NInv)", "0")
     put("s_ncon_all", "Contracts in the list", "=n_master", "0")
+    for cell in list(calc._cells.values()):
+        cell.font = fnt(9)
+
+
+    # ---------------- Calc: contract types, revenue, card chart ---------------- #
+    K_ST = max(3, len(stat_list))
+    KT = alloc(["lab", "n", "val", "inv", "paid", "unpaid", "treas", "ntr", "stt", "stat"])
+    KS = alloc(["lab"] + [f"s{j}" for j in range(K_ST)])
+    for n_, h_ in zip(KT, ["type", "contracts", "value USD", "invoiced USD", "paid USD", "unpaid USD", "treasury USD", "treasury invoices", "status text", "status"]):
+        calc[f"{KT[n_]}2"] = h_
+    labs = list(CLASSES) + ["All contracts"]
+    for i, lab in enumerate(labs):
+        r = 3 + i
+        calc[f"{KT['lab']}{r}"] = lab
+        tot = i == len(CLASSES)
+        calc[f"{KT['n']}{r}"] = '=COUNTIF(t_No,"?*")' if tot else f'=COUNTIFS(t_Cls,{KT["lab"]}{r})'
+        for key, tn in (("val", "CommitU"), ("inv", "InvU"), ("paid", "PayU"), ("unpaid", "UnpaidU"), ("treas", "TreasU"), ("ntr", "Ntr")):
+            calc[f"{KT[key]}{r}"] = f"=SUM(t_{tn})" if tot else f'=SUMIFS(t_{tn},t_Cls,{KT["lab"]}{r})'
+        calc[f"{KS['lab']}{r}"] = f"={KT['lab']}{r}"
+        parts = []
+        for j in range(K_ST):
+            c_ = f"{KS['s' + str(j)]}{r}"
+            calc[c_] = (f'=IF(INDEX(st_List,{j + 1})="",0,COUNTIF(t_Status,INDEX(st_List,{j + 1})))' if tot else
+                        f'=IF(INDEX(st_List,{j + 1})="",0,COUNTIFS(t_Cls,{KT["lab"]}{r},t_Status,INDEX(st_List,{j + 1})))')
+            parts.append(f'IF({c_}>0,INDEX(st_List,{j + 1})&" "&{c_}&"  |  ","")')
+        rest = f'{KT["n"]}{r}-SUM({KS["s0"]}{r}:{KS["s" + str(K_ST - 1)]}{r})'
+        parts.append(f'IF({rest}>0,"Other "&({rest})&"  |  ","")')
+        calc[f"{KT['stt']}{r}"] = "=" + "&".join(parts)
+        calc[f"{KT['stat']}{r}"] = f'=IF({KT["stt"]}{r}="","",LEFT({KT["stt"]}{r},LEN({KT["stt"]}{r})-5))'
+    KROW = {lab: 3 + i for i, lab in enumerate(labs)}
+    kc = lambda key, lab: f"Calc!${KT[key]}${KROW[lab]}"
+    put("k_uncl", "Contracts without a DCC / OPEX type", f"={KT['n']}{KROW['All contracts']}-{KT['n']}{KROW['DCC']}-{KT['n']}{KROW['OPEX']}", "0")
+    put("k_unc_inv", "Invoiced USD of contracts without a type", f"={KT['inv']}{KROW['All contracts']}-{KT['inv']}{KROW['DCC']}-{KT['inv']}{KROW['OPEX']}", "#,##0")
+    STC = alloc(["lab"] + [c.lower() for c in CLASSES])
+    calc[f"{STC['lab']}2"] = "status"
+    for c_i, cl in enumerate(CLASSES):
+        calc[f"{STC[cl.lower()]}2"] = cl
+    for j in range(K_ST):
+        r = 3 + j
+        calc[f"{STC['lab']}{r}"] = f'=INDEX(st_List,{j + 1})&""'
+        for cl in CLASSES:
+            calc[f"{STC[cl.lower()]}{r}"] = f"={KS['s' + str(j)]}{KROW[cl]}"
+    PST = alloc(["lab", "paid", "treas", "other"])
+    for n_, h_ in zip(PST, ["type", "Paid", "In treasury", "Other unpaid"]):
+        calc[f"{PST[n_]}2"] = h_
+    for i, cl in enumerate(CLASSES):
+        r = 3 + i
+        calc[f"{PST['lab']}{r}"] = cl
+        calc[f"{PST['paid']}{r}"] = f"={KT['paid']}{KROW[cl]}"
+        calc[f"{PST['treas']}{r}"] = f"={KT['treas']}{KROW[cl]}"
+        calc[f"{PST['other']}{r}"] = f"=MAX(0,{KT['unpaid']}{KROW[cl]}-{KT['treas']}{KROW[cl]})"
+
+    # revenue: totals and a window of N_RV months starting at the first month with data
+    RVF = alloc(["i", "flag"])
+    for i in range(1, CAP_REV + 1):
+        r = 2 + i
+        calc[f"{RVF['i']}{r}"] = i
+        calc[f"{RVF['flag']}{r}"] = f'=IF(OR(ISNUMBER(INDEX(rev_Q,{i})),ISNUMBER(INDEX(rev_E,{i})),ISNUMBER(INDEX(rev_P,{i}))),1,0)'
+    rvf = f"${RVF['flag']}$3:${RVF['flag']}${2 + CAP_REV}"
+    put("rv_first", "First revenue month (position)", f"=IFERROR(MATCH(1,{rvf},0),1)", "0")
+    put("rv_s", "Revenue chart start (position)", f'=MAX(1,MIN({L("rv_first")},{CAP_REV - N_RV + 1}))', "0")
+    put("rv_nq", "Months with QCRFS revenue", "=COUNT(rev_Q)", "0")
+    put("rv_ne", "Months with entitlement", "=COUNT(rev_E)", "0")
+    put("rv_np", "Months with production", "=COUNT(rev_P)", "0")
+    put("rv_q", "QCRFS revenue total", f'=IF({L("rv_nq")}=0,"",SUM(rev_Q))', "#,##0")
+    put("rv_e", "Entitlement total", f'=IF({L("rv_ne")}=0,"",SUM(rev_E))', "#,##0")
+    put("rv_p", "Production total", f'=IF({L("rv_np")}=0,"",SUM(rev_P))', "#,##0")
+    put("rv_d", "QCRFS - entitlement (months with both)", f'=IF(OR({L("rv_nq")}=0,{L("rv_ne")}=0),"",SUM(rev_Q)-SUM(rev_E))', "#,##0")
+    RVC = alloc(["lab", "q", "e"])
+    for n_, h_ in zip(RVC, ["month", "QCRFS revenue", "Entitlement"]):
+        calc[f"{RVC[n_]}2"] = h_
+    for k in range(1, N_RV + 1):
+        r = 2 + k
+        pos = f'{L("rv_s")}+{k - 1}'
+        calc[f"{RVC['lab']}{r}"] = f'=INDEX({MONTHS},MONTH(INDEX(rev_M,{pos})))&"-"&RIGHT(YEAR(INDEX(rev_M,{pos})),2)'
+        calc[f"{RVC['q']}{r}"] = f'=N(INDEX(rev_Q,{pos}))'
+        calc[f"{RVC['e']}{r}"] = f'=N(INDEX(rev_E,{pos}))'
+
+    # card chart: monthly and cumulative figures of the selected contract
+    sel_ = L("sel")
+    mfirst = lambda col, extra="": f'=IF({sel_}="","",IFERROR(IF(_xlfn.MINIFS({IR(col)},{IR("ctr")},{sel_}{extra})>0,_xlfn.MINIFS({IR(col)},{IR("ctr")},{sel_}{extra}),""),""))'
+    mlast = lambda col, extra="": f'=IF({sel_}="","",IFERROR(IF(_xlfn.MAXIFS({IR(col)},{IR("ctr")},{sel_}{extra})>0,_xlfn.MAXIFS({IR(col)},{IR("ctr")},{sel_}{extra}),""),""))'
+    put("ch_sm", "Signing month", f'=IF(ISNUMBER({L("sign")}),DATE(YEAR({L("sign")}),MONTH({L("sign")}),1),"")', "mmm-yy")
+    put("ch_fi", "First invoice month", mfirst("cm"), "mmm-yy")
+    put("ch_li", "Last invoice month", mlast("cm"), "mmm-yy")
+    put("ch_fp", "First payment month", mfirst("pm", f',{IR("pay_u")},"<>0"'), "mmm-yy")
+    put("ch_lp", "Last payment month", mlast("pm", f',{IR("pay_u")},"<>0"'), "mmm-yy")
+    BV = alloc(["i", "hdr", "val", "fl"])
+    for n_, h_ in zip(BV, ["#", "month", "budget USD", "has budget"]):
+        calc[f"{BV[n_]}2"] = h_
+    for j in range(1, CAP_BM + 1):
+        r = 2 + j
+        calc[f"{BV['i']}{r}"] = j
+        calc[f"{BV['hdr']}{r}"] = f'=IF(ISNUMBER(INDEX(bud_Hdr,{j})),INDEX(bud_Hdr,{j}),"")'
+        calc[f"{BV['val']}{r}"] = f'=IF({sel_}="",0,SUMIFS(INDEX(bud_Grid,0,{j}),bud_No,{sel_}))'
+        calc[f"{BV['fl']}{r}"] = f'=IF({BV["val"]}{r}<>0,1,0)'
+    bvr = lambda c: f"${BV[c]}$3:${BV[c]}${2 + CAP_BM}"
+    put("ch_has", "Budget entered for the contract (1/0)", f'=IF(SUM({bvr("fl")})>0,1,0)', "0")
+    put("ch_fb", "First budget month", f'=IF({L("ch_has")}=0,"",INDEX({bvr("hdr")},MATCH(1,{bvr("fl")},0)))', "mmm-yy")
+    put("ch_lb", "Last budget month", f'=IF({L("ch_has")}=0,"",INDEX({bvr("hdr")},SUMPRODUCT(MAX({bvr("fl")}*{bvr("i")}))))', "mmm-yy")
+    put("ch_s0", "Chart: earliest month", f'=IF(COUNT({L("ch_sm")},{L("ch_fi")},{L("ch_fp")},{L("ch_fb")})=0,"",MIN({L("ch_sm")},{L("ch_fi")},{L("ch_fp")},{L("ch_fb")}))', "mmm-yy")
+    put("ch_fn", "Chart: finish month (not later than the as-of date)",
+        f'=IF(AND({L("sel")}<>"",ISNUMBER({L("fin")})),DATE(YEAR(MIN({L("fin")},{L("asof")})),MONTH(MIN({L("fin")},{L("asof")})),1),"")', "mmm-yy")
+    put("ch_e0", "Chart: last month with data", f'=IF(COUNT({L("ch_li")},{L("ch_lp")},{L("ch_lb")},{L("ch_fn")})=0,"",MAX({L("ch_li")},{L("ch_lp")},{L("ch_lb")},{L("ch_fn")}))', "mmm-yy")
+    put("ch_start", "Chart: first month shown", f'=IF({L("ch_s0")}="","",IF({L("ch_e0")}="",{L("ch_s0")},MAX({L("ch_s0")},EDATE({L("ch_e0")},-{N_CH - 1}))))', "mmm-yy")
+    put("ch_act", "Chart: last month with invoices or payments", f'=IF(COUNT({L("ch_li")},{L("ch_lp")})=0,"",MAX({L("ch_li")},{L("ch_lp")}))', "mmm-yy")
+    CT = alloc(["k", "m", "lab", "minv", "mpay", "mbud", "cinv", "cpay", "cbud", "ceil", "pminv", "pmpay", "pmbud", "pinv", "ppay", "pbud", "pceil", "pover", "fi", "fp"])
+    for n_, h_ in zip(CT, ["#", "month", "label", "m invoiced", "m paid", "m budget", "c invoiced", "c paid", "c budget", "ceiling",
+                           "Invoiced", "Paid", "Budget", "Invoiced", "Paid", "Budget", "Contract ceiling", "Over budget", "inv over", "paid over"]):
+        calc[f"{CT[n_]}2"] = h_
+    price = f'am_Kind,"Price"'
+    for k in range(1, N_CH + 1):
+        r = 2 + k
+        c = lambda n_: f"{CT[n_]}{r}"
+        m_ = c("m")
+        nm = f'EDATE({m_},1)'
+        calc[c("k")] = k
+        calc[c("m")] = f'=IF({L("ch_start")}="","",EDATE({L("ch_start")},{k - 1}))'
+        calc[c("lab")] = f'=IF({m_}="","",INDEX({MONTHS},MONTH({m_}))&"-"&RIGHT(YEAR({m_}),2))'
+        calc[c("minv")] = f'=IF({m_}="",0,SUMIFS({IR("inv_u")},{IR("ctr")},{sel_},{IR("cm")},{m_}))'
+        calc[c("mpay")] = f'=IF({m_}="",0,SUMIFS({IR("pay_u")},{IR("ctr")},{sel_},{IR("pm")},{m_}))'
+        calc[c("mbud")] = f'=IF({m_}="",0,SUMIFS({bvr("val")},{bvr("hdr")},">="&{m_},{bvr("hdr")},"<"&{nm}))'
+        calc[c("cinv")] = f'=IF({m_}="",0,SUMIFS({IR("inv_u")},{IR("ctr")},{sel_},{IR("cm")},"<="&{m_}))'
+        calc[c("cpay")] = f'=IF({m_}="",0,SUMIFS({IR("pay_u")},{IR("ctr")},{sel_},{IR("pm")},"<="&{m_}))'
+        calc[c("cbud")] = f'=IF({m_}="",0,SUMIFS({bvr("val")},{bvr("hdr")},"<"&{nm}))'
+        calc[c("ceil")] = (f'=IF(OR({m_}="",{L("idx")}<=0),NA(),{L("orig_u")}+SUMIFS(am_Usd,am_No,{sel_},{price},am_Date,"<"&{nm})'
+                           f'+SUMIFS(am_Usd,am_No,{sel_},{price})-SUMIFS(am_Usd,am_No,{sel_},{price},am_Date,">0"))')
+        calc[c("pminv")] = f'=IF({m_}="",NA(),{c("minv")})'
+        calc[c("pmpay")] = f'=IF({m_}="",NA(),{c("mpay")})'
+        calc[c("pmbud")] = f'=IF(OR({m_}="",{L("ch_has")}=0),NA(),{c("mbud")})'
+        calc[c("pinv")] = f'=IF(OR({m_}="",{L("ch_act")}=""),NA(),IF({m_}>{L("ch_act")},NA(),{c("cinv")}))'
+        calc[c("ppay")] = f'=IF(OR({m_}="",{L("ch_act")}=""),NA(),IF({m_}>{L("ch_act")},NA(),{c("cpay")}))'
+        calc[c("pbud")] = f'=IF(OR({m_}="",{L("ch_has")}=0),NA(),{c("cbud")})'
+        calc[c("pceil")] = f'={c("ceil")}'
+        calc[c("fi")] = f'=IF(AND({L("ch_has")}=1,ISNUMBER({c("pinv")})),IF({c("cinv")}>{c("cbud")}+0.5,1,0),0)'
+        calc[c("fp")] = f'=IF(AND({L("ch_has")}=1,ISNUMBER({c("ppay")})),IF({c("cpay")}>{c("cbud")}+0.5,1,0),0)'
+        calc[c("pover")] = f'=IF({c("fi")}=1,{c("cinv")},NA())'
+    ctr_ = lambda n_: f"${CT[n_]}$3:${CT[n_]}${2 + N_CH}"
+    lastpos = f'MATCH({L("ch_act")},{ctr_("m")},0)'
+    put("ch_ei", "Invoiced above budget: first month", f'=IFERROR(INDEX({ctr_("lab")},MATCH(1,{ctr_("fi")},0)),"")')
+    put("ch_ep", "Paid above budget: first month", f'=IFERROR(INDEX({ctr_("lab")},MATCH(1,{ctr_("fp")},0)),"")')
+    put("ch_xi", "Invoiced above budget: excess", f'=IF({L("ch_ei")}="",0,IFERROR(INDEX({ctr_("cinv")},{lastpos})-INDEX({ctr_("cbud")},{lastpos}),0))', "#,##0")
+    put("ch_xp", "Paid above budget: excess", f'=IF({L("ch_ep")}="",0,IFERROR(INDEX({ctr_("cpay")},{lastpos})-INDEX({ctr_("cbud")},{lastpos}),0))', "#,##0")
+    put("ch_chk", "Budget check",
+        f'=IF({L("idx")}<=0,"",IF({L("ch_has")}=0,"No budget entered for this contract (sheet Budget)",'
+        f'IF(AND({L("ch_ei")}="",{L("ch_ep")}=""),"Within budget",'
+        f'TRIM(IF({L("ch_ei")}<>"","Invoiced above budget since "&{L("ch_ei")}&" (USD "&TEXT({L("ch_xi")},"#,##0")&" over)","")&'
+        f'IF(AND({L("ch_ei")}<>"",{L("ch_ep")}<>""),"   |   ","")&'
+        f'IF({L("ch_ep")}<>"","Paid above budget since "&{L("ch_ep")}&" (USD "&TEXT({L("ch_xp")},"#,##0")&" over)","")))))')
+    put("ch_ud_i", "Invoiced USD without a date", f'=IF({L("idx")}<=0,0,SUMIFS({IR("inv_u")},{IR("ctr")},{sel_})-SUMIFS({IR("inv_u")},{IR("ctr")},{sel_},{IR("cm")},">0"))', "#,##0")
+    put("ch_ud_p", "Paid USD without a date", f'=IF({L("idx")}<=0,0,SUMIFS({IR("pay_u")},{IR("ctr")},{sel_})-SUMIFS({IR("pay_u")},{IR("ctr")},{sel_},{IR("pm")},">0"))', "#,##0")
+    put("ch_oa", "Payment on account USD", f'=IF({L("idx")}<=0,0,N({L("payoa")})*N({L("fac")}))', "#,##0")
+    put("ch_note", "Chart note",
+        f'=IF({L("idx")}<=0,"",TRIM(IF({L("ch_ud_i")}>0.5,"Not in the chart: invoiced USD "&TEXT({L("ch_ud_i")},"#,##0")&" without a date.   ","")&'
+        f'IF({L("ch_ud_p")}>0.5,"Paid USD "&TEXT({L("ch_ud_p")},"#,##0")&" without a date.   ","")&'
+        f'IF({L("ch_oa")}>0.5,"Payment on account USD "&TEXT({L("ch_oa")},"#,##0")&" has no date.","")))')
     for cell in list(calc._cells.values()):
         cell.font = fnt(9)
 
@@ -1258,7 +1530,10 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
               ("Contracts found only in payment orders (SO-... numbers)", "=n_ord", 0),
               ("Contracts beyond Master capacity", f"=MAX(0,n_master-{CAP_M})", 1),
               ("Invoice rows with unknown currency", "=" + S["n_bad_i"], 1),
-              ("Invoice rows with status outside Paid / Treasury / Finance", f'=COUNTIF({IR("st")},"Other")', 0)]
+              ("Invoice rows with status outside Paid / Treasury / Finance", f'=COUNTIF({IR("st")},"Other")', 0),
+              ("Contracts without DCC / OPEX type", "=" + S["k_uncl"], 0),
+              ("Contracts with a status that is not in the list (columns X:Y)", '=SUMPRODUCT((t_Status<>"")*ISNA(MATCH(t_Status,st_List,0)))', 0),
+              ("Budget rows: contract not in the contract list", '=SUMPRODUCT((bud_No<>"")*ISNA(MATCH(bud_No,m_No,0)))', 1)]
     for i, (lab, f, flag) in enumerate(checks):
         plain(wsS.cell(S_FIRST + i, 21, lab))
         c = plain(wsS.cell(S_FIRST + i, 22, f), True, A_R)
@@ -1269,9 +1544,6 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
     # ---------------- Database: fill the metric columns ---------------- #
     if dbk_last:
         dbk = wb[SH_DBK]
-        dbk["I1"].comment = Comment("USD per 1 unit of the contract currency: from Contract_Info (USD_Equvalent / Contract_Amount). Only contracts that are not in Contract_Info use the Rates sheet (as-of quarter).", "Contract Card")
-        dbk["J1"].comment = Comment("Original contract value in USD (without amendments).", "Contract Card")
-        dbk["K1"].comment = Comment("Actual Cost = total of the invoices (Net + VAT, all statuses) of the contract in sheet 'Invoice _Info', in contract currency. It is the 'Total of Invoices' of the Invoicing Status Summary.", "Contract Card")
         for r in range(2, dbk_last + 1):
             d = f"$D{r}"
             dbk[f"I{r}"] = f'=IFERROR(INDEX(t_Fac,MATCH($D{r},m_No,0)),"")'
@@ -1317,8 +1589,8 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
          f'=IF({ok},{S["nappr"]}&" of "&{S["ninv"]}&" invoices approved","")'),
         ("PAID", "pay_u", "totpay",
          f'=IF({ok},IF(ISNUMBER({S["finp"]}),TEXT({S["finp"]},"0.0%")&" of commitment",""),"")'),
-        ("UNPAID INVOICES", "unpaid_u", "unpaid",
-         "=\"\""),
+        ("TREASURY", "treas_u", "treas",
+         f'=IF({ok},IF(N({S["ntr"]})>0,{S["ntr"]}&IF(N({S["ntr"]})=1," invoice"," invoices")&" waiting for payment","No invoice in Treasury"),"")'),
         ("REMAINING BUDGET", "remain_u", "remain",
          f'=IF({ok},IF(ISNUMBER({S["remain"]}),"","enter it in Database, column L"),"")'),
     ]
@@ -1340,7 +1612,7 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
             ("Finish date (with amendments)", (f'=IF({S["idx"]}>0,IF(ISNUMBER({S["fin"]}),TEXT({S["fin"]},"dd-mmm-yyyy")&IF(N({S["tmon"]})+N({S["tday"]})>0,'
                                                f'"  (original "&TEXT({S["fin0"]},"dd-mmm-yyyy")&IF(N({S["tmon"]})>0,", +"&{S["tmon"]}&" months","")&'
                                                f'IF(N({S["tday"]})>0,", +"&{S["tday"]}&" days","")&")",""),"—"),"")'), None),
-            ("Schedule", vis("daystxt"), None), ("Status", vis("status"), None),
+            ("Schedule", vis("daystxt"), None), ("Status", vis("status"), None), ("DCC / OPEX", vis("cls"), None),
             ("Last payment", (f'=IF({S["idx"]}>0,IF({S["lastd"]}>0,TEXT({S["lastd"]},"dd-mmm-yyyy")&"  |  USD "&TEXT({S["lasta"]},"#,##0"),"—"),"")'), None)]
     for i, (lab, f, nf) in enumerate(left):
         r = 14 + i
@@ -1364,21 +1636,94 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         merge(card, f"H{r}:K{r}", lab, font=fnt(10, True, MUTED), al=A_L, border=Border(bottom=hair))
         merge(card, f"L{r}:M{r}", f'=IF({S["idx"]}>0,{S[k]},"")', font=fnt(10, i == 6), al=A_R, border=Border(bottom=hair), nf=NF_MONEY)
     card.row_dimensions[25].height = 10
+
+    # ---- chart section: invoiced and paid by month, cumulative against budget and ceiling
+    LT = 47                      # title row of the list below the charts
+    TH = LT + 1
+    for rng, txt_ in (("B26:G26", "Invoiced and paid by month (USD)"), ("H26:M26", "Cumulative against budget and contract ceiling (USD)")):
+        merge(card, rng, txt_, font=fnt(11, True, DEEP), al=A_L, border=Border(bottom=ind))
+    card.row_dimensions[26].height = 22
+    rows_ = lambda n_: Reference(calc, min_col=CI_(CT[n_]), min_row=2, max_row=2 + N_CH)
+    cats_ = Reference(calc, min_col=CI_(CT["lab"]), min_row=3, max_row=2 + N_CH)
+    GRID = GraphicalProperties(ln=LineProperties(solidFill="E5E7EB"))
+    C_INV, C_PAID, C_BUD, C_CEIL, C_OVER = INDIGO, "D9A441", "4B5563", "B91C1C", "DC2626"
+
+    def style_line(sr_, color, width=22000, dash=None, marker=None):
+        sr_.graphicalProperties.line.solidFill = color
+        sr_.graphicalProperties.line.width = width
+        if dash:
+            sr_.graphicalProperties.line.dashStyle = dash
+        sr_.smooth = False
+        if marker:
+            sr_.marker.symbol = marker
+            sr_.marker.size = 5
+            sr_.marker.graphicalProperties = GraphicalProperties(solidFill=color)
+            sr_.marker.graphicalProperties.line.solidFill = color
+        else:
+            sr_.marker.symbol = "none"
+
+    def finish_chart(ch_, title_, w_, h_):
+        chart_title(ch_, title_)
+        ch_.roundedCorners = False
+        ch_.dispBlanksAs = "gap"
+        ch_.x_axis.delete = ch_.y_axis.delete = False
+        ch_.y_axis.numFmt = "$#,##0"
+        ch_.y_axis.majorGridlines.spPr = GRID
+        ch_.x_axis.tickLblSkip = 3
+        ch_.legend.position = "b"
+        ch_.legend.overlay = False
+        ch_.width, ch_.height = w_, h_
+
+    mb = BarChart()
+    mb.type, mb.style, mb.grouping, mb.gapWidth = "col", 10, "clustered", 60
+    for n_, col_ in (("pminv", C_INV), ("pmpay", C_PAID)):
+        mb.add_data(rows_(n_), titles_from_data=True)
+        mb.series[-1].graphicalProperties.solidFill = col_
+        mb.series[-1].graphicalProperties.line.solidFill = col_
+    mb.set_categories(cats_)
+    ml = LineChart()
+    ml.add_data(rows_("pmbud"), titles_from_data=True)
+    ml.set_categories(cats_)
+    style_line(ml.series[0], C_BUD, 19000, "dash", "circle")
+    mb += ml
+    finish_chart(mb, "Monthly invoiced and paid, with the monthly budget", 15.6, 8.2)
+    card.add_chart(mb, "B27")
+
+    cl_ = LineChart()
+    cl_.style = 10
+    for n_ in ("pinv", "ppay", "pbud", "pceil", "pover"):
+        cl_.add_data(rows_(n_), titles_from_data=True)
+    cl_.set_categories(cats_)
+    style_line(cl_.series[0], C_INV, 26000)
+    style_line(cl_.series[1], C_PAID, 26000)
+    style_line(cl_.series[2], C_BUD, 19000, "dash")
+    style_line(cl_.series[3], C_CEIL, 19000, "sysDot")
+    style_line(cl_.series[4], C_OVER, 12700, None, "diamond")
+    cl_.series[4].graphicalProperties.line.noFill = True
+    cl_.series[4].marker.size = 9
+    finish_chart(cl_, "Cumulative invoiced and paid; the ceiling grows with every price amendment", 17.3, 8.2)
+    card.add_chart(cl_, "H27")
+    card.row_dimensions[43].height = 6
+    chk = merge(card, "B44:M44", f'=IF({S["idx"]}>0,{S["ch_chk"]},"")', font=fnt(10, True, MUTED), al=A_L)
+    card.row_dimensions[44].height = 22
+    card.conditional_formatting.add("B44:M44", FormulaRule(formula=['OR(LEFT($B$44,8)="Invoiced",LEFT($B$44,4)="Paid")'], font=Font(color="B91C1C", bold=True), fill=fill("FDE2E2")))
+    card.conditional_formatting.add("B44:M44", FormulaRule(formula=['$B$44="Within budget"'], font=Font(color="15803D", bold=True)))
+    merge(card, "B45:M45", f'=IF({S["idx"]}>0,{S["ch_note"]},"")', font=fnt(9, color=MUTED), al=A_L)
+    card.row_dimensions[46].height = 8
     # list
-    TH = 27
     FIRST, LAST = TH + 1, TH + CAP_ROWS
     view = S["view"]
-    merge(card, "B26:E26", f'=IF({view}="Invoices","Invoices","Payment orders")&"  ("&{S["n_list"]}&")"', font=Font(name=FONT, size=11, bold=True, color=DEEP), al=A_L, border=Border(bottom=ind))
-    merge(card, "F26:H26", (f'=IF({S["sel"]}="","Select a contract in D6",IF({S["n_list"]}>{CAP_ROWS},"Only the first {CAP_ROWS} rows are shown",'
+    merge(card, f"B{LT}:E{LT}", f'=IF({view}="Invoices","Invoices","Payment orders")&"  ("&{S["n_list"]}&")"', font=Font(name=FONT, size=11, bold=True, color=DEEP), al=A_L, border=Border(bottom=ind))
+    merge(card, f"F{LT}:H{LT}", (f'=IF({S["sel"]}="","Select a contract in D6",IF({S["n_list"]}>{CAP_ROWS},"Only the first {CAP_ROWS} rows are shown",'
                             f'IF({S["n_list"]}=0,"Nothing found for this contract in this view",IF({view}="Invoices","Amounts in contract currency","Orders: amounts in their own currency"))))'),
           font=fnt(9, color=MUTED), al=A_L, border=Border(bottom=ind))
     for c_ in "IJKLM":
-        card[f"{c_}26"].border = Border(bottom=ind)
+        card[f"{c_}{LT}"].border = Border(bottom=ind)
     for c_, base in (("I", f'IF({view}="Invoices",SUM(I{FIRST}:I{LAST}),"")'), ("K", f'IF({view}="Invoices",SUM(K{FIRST}:K{LAST}),"")'),
                      ("L", f"SUM(L{FIRST}:L{LAST})")):
-        card[f"{c_}26"] = "=" + base
-        sty(card[f"{c_}26"], font=fnt(10, True, DEEP), al=A_R, border=Border(bottom=ind), nf=NF_MONEY)
-    card.row_dimensions[26].height = 22
+        card[f"{c_}{LT}"] = "=" + base
+        sty(card[f"{c_}{LT}"], font=fnt(10, True, DEEP), al=A_R, border=Border(bottom=ind), nf=NF_MONEY)
+    card.row_dimensions[LT].height = 22
     heads = [("B", "C", 'Invoice', 'Request / description'), ("D", "E", "Work period", "Supplier"), ("F", None, "Invoice date", "Document date"),
              ("G", None, "Last payment date", "Payment date"), ("H", None, "Currency", "Currency"), ("I", None, "Net + VAT", "Amount payable"),
              ("J", None, "Status", "Status"), ("K", None, "Payment", "Paid"), ("L", None, "Amount (USD)", "Amount (USD)"),
@@ -1452,40 +1797,115 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
     merge(dash, "B3:M3", (f'="Invoicing status: "&{S["s_ninv"]}&" invoices on "&{S["s_ncon"]}&" contracts  |  Payment orders: "&{S["g_n"]}&'
                           f'IF(ISNUMBER({S["g_t0"]}),"  ("&TEXT({S["g_t0"]},"dd-mmm-yyyy")&" to "&TEXT({S["g_t1"]},"dd-mmm-yyyy")&")","")&"  |  all amounts in USD"'),
           font=fnt(9, color=MUTED), al=A_L)
+    A_LV = Alignment(horizontal="left", vertical="center", shrink_to_fit=True)
 
     def section(r, text):
         merge(dash, f"B{r}:M{r}", text, font=fnt(11, True, DEEP), al=A_L, border=Border(bottom=ind))
         dash.row_dimensions[r].height = 24
 
-    def dtile(c1, r, label, valf, subf):
-        a, b = CL(c1), CL(c1 + 2)
-        merge(dash, f"{a}{r}:{b}{r}", label, font=fnt(8, True, MUTED), al=A_L, border=Border(top=med))
-        merge(dash, f"{a}{r + 1}:{b}{r + 1}", valf, font=Font(name=FONT, size=22, bold=True, color=INDIGO), al=A_L, nf=NF_KPI)
-        merge(dash, f"{a}{r + 2}:{b}{r + 2}", subf, font=fnt(9, color=MUTED), al=A_LS)
-        dash.row_dimensions[r + 1].height = 36
+    def tile(c1, r, span, label, valf, subf, nf=NF_KPI, size=16):
+        a_, b_ = CL(c1), CL(c1 + span - 1)
+        merge(dash, f"{a_}{r}:{b_}{r}", label, font=fnt(8, True, MUTED), al=A_L, border=Border(top=med))
+        merge(dash, f"{a_}{r + 1}:{b_}{r + 1}", valf, font=Font(name=FONT, size=size, bold=True, color=INDIGO), al=A_LV, nf=nf)
+        merge(dash, f"{a_}{r + 2}:{b_}{r + 2}", subf, font=fnt(9, color=MUTED), al=A_LS)
+        dash.row_dimensions[r + 1].height = 30 if size < 20 else 36
 
-    def pct(a, b):
-        return f'IF({b}>0,TEXT({a}/{b},"0.0%"),"")'
-    section(5, "Contracts: invoicing status (sheet Invoice _Info)")
-    dtile(2, 6, "TOTAL INVOICED (Net + VAT)", f'={S["s_inv"]}', f'={S["s_ncon"]}&" contracts, "&{S["s_ninv"]}&" invoices"')
-    dtile(5, 6, "CERTIFIED (approved invoices)", f'={S["s_appr"]}', f'={pct(S["s_appr"], S["s_inv"])}&" of invoiced"')
-    dtile(8, 6, "PAID", f'={S["s_inv"]}-{S["s_unpaid"]}', f'={pct("(" + S["s_inv"] + "-" + S["s_unpaid"] + ")", S["s_inv"])}&" of invoiced"')
-    dtile(11, 6, "UNPAID INVOICES", f'={S["s_unpaid"]}', f'="In Treasury: "&TEXT({S["s_treas"]},"$#,##0")')
-    section(10, "")
-    dash["B10"].value = "Top contracts by invoiced amount"
+    def dtile(c1, r, label, valf, subf):
+        tile(c1, r, 3, label, valf, subf, NF_KPI, 22)
+
+    def pct(a_, b_):
+        return f'IF({b_}>0,TEXT({a_}/{b_},"0.0%"),"")'
+
+    def style_chart(ch_, title_, w_, h_, legend=True):
+        chart_title(ch_, title_)
+        ch_.roundedCorners = False
+        ch_.x_axis.delete = ch_.y_axis.delete = False
+        if ch_.legend is not None:
+            ch_.legend.overlay = False
+            ch_.legend.position = "b"
+        ch_.width, ch_.height = w_, h_
+
+    # ---- contracts by type
+    section(5, "Contracts by type")
+
+    def type_block(r, lab, title):
+        merge(dash, f"B{r}:M{r}", title, font=fnt(10, True, DEEP), fl=SOFT, al=A_L)
+        dash.row_dimensions[r].height = 20
+        k = lambda key: kc(key, lab)
+        tl = [("CONTRACTS", f"={k('n')}", f"={k('stat')}", "0"),
+              ("CONTRACT VALUE", f"={k('val')}", '="including amendments"', NF_KPI),
+              ("INVOICED", f"={k('inv')}", f'=IF({k("val")}>0,TEXT({k("inv")}/{k("val")},"0.0%")&" of contract value","")', NF_KPI),
+              ("PAID", f"={k('paid')}", f'={pct(k("paid"), k("inv"))}&IF({k("inv")}>0," of invoiced","")', NF_KPI),
+              ("UNPAID", f"={k('unpaid')}", f'={pct(k("unpaid"), k("inv"))}&IF({k("inv")}>0," of invoiced","")', NF_KPI),
+              ("TREASURY", f"={k('treas')}", f'={k("ntr")}&IF({k("ntr")}=1," invoice"," invoices")&" waiting for payment"', NF_KPI)]
+        for i, (l_, v_, sub_, nf_) in enumerate(tl):
+            tile(2 + 2 * i, r + 1, 2, l_, v_, sub_, nf_)
+    type_block(6, "DCC", "1   DCC")
+    type_block(11, "OPEX", "2   OPEX")
+    type_block(16, "All contracts", "All contracts")
+    for r_ in (10, 15):
+        dash.row_dimensions[r_].height = 8
+    merge(dash, "B20:M20", (f'=IF({S["k_uncl"]}>0,{S["k_uncl"]}&IF({S["k_uncl"]}=1," contract has"," contracts have")&" no DCC / OPEX type; they are only in the total '
+                            f'(invoiced USD "&TEXT({S["k_unc_inv"]},"#,##0")&").","")'), font=fnt(9, color=MUTED), al=A_L)
+    dash.row_dimensions[21].height = 8
+    cs = BarChart()
+    cs.type, cs.style, cs.grouping, cs.gapWidth = "col", 10, "clustered", 80
+    for cl, col_ in zip(CLASSES, (INDIGO, "D9A441")):
+        cs.add_data(Reference(calc, min_col=CI_(STC[cl.lower()]), min_row=2, max_row=2 + K_ST), titles_from_data=True)
+        cs.series[-1].graphicalProperties.solidFill = col_
+    cs.set_categories(Reference(calc, min_col=CI_(STC["lab"]), min_row=3, max_row=2 + K_ST))
+    cs.y_axis.numFmt = "0"
+    cs.y_axis.majorGridlines = None
+    style_chart(cs, "Contracts by status", 15.4, 8.4)
+    dash.add_chart(cs, "B22")
+    ps = BarChart()
+    ps.type, ps.style, ps.grouping, ps.overlap, ps.gapWidth = "col", 10, "stacked", 100, 80
+    for n_, col_ in (("paid", INDIGO), ("treas", "D9A441"), ("other", "B8C4C2")):
+        ps.add_data(Reference(calc, min_col=CI_(PST[n_]), min_row=2, max_row=2 + len(CLASSES)), titles_from_data=True)
+        ps.series[-1].graphicalProperties.solidFill = col_
+    ps.set_categories(Reference(calc, min_col=CI_(PST["lab"]), min_row=3, max_row=2 + len(CLASSES)))
+    ps.y_axis.numFmt = "$#,##0"
+    ps.y_axis.majorGridlines = None
+    style_chart(ps, "Invoices: paid, in treasury and other unpaid (USD)", 11.8, 8.4)
+    dash.add_chart(ps, "H22")
+
+    # ---- revenue and production
+    section(40, "Revenue and production")
+    nodata = lambda key, txt_: f'=IF({S[key]}="","{txt_}","")'
+    dtile(2, 41, "TOTAL REVENUE (QCRFS)", f'=IF({S["rv_q"]}="","—",{S["rv_q"]})',
+          f'=IF({S["rv_q"]}="","No data yet: fill sheet Revenue",{S["rv_nq"]}&" months")')
+    dtile(5, 41, "ENTITLEMENT", f'=IF({S["rv_e"]}="","—",{S["rv_e"]})',
+          f'=IF({S["rv_e"]}="","No data yet: fill sheet Revenue",{S["rv_ne"]}&" months")')
+    dtile(8, 41, "QCRFS MINUS ENTITLEMENT", f'=IF({S["rv_d"]}="","—",{S["rv_d"]})',
+          f'=IF({S["rv_d"]}="","",IF(N({S["rv_e"]})<>0,TEXT({S["rv_d"]}/{S["rv_e"]},"0.0%")&" of entitlement",""))')
+    tile(11, 41, 3, "PRODUCTION (bbl)", f'=IF({S["rv_p"]}="","—",{S["rv_p"]})',
+         f'=IF({S["rv_p"]}="","To be added: sheet Revenue, column D",{S["rv_np"]}&" months")', "#,##0", 22)
+    dash.row_dimensions[44].height = 8
+    rv = BarChart()
+    rv.type, rv.style, rv.grouping, rv.gapWidth = "col", 10, "clustered", 60
+    for n_, col_ in (("q", INDIGO), ("e", "D9A441")):
+        rv.add_data(Reference(calc, min_col=CI_(RVC[n_]), min_row=2, max_row=2 + N_RV), titles_from_data=True)
+        rv.series[-1].graphicalProperties.solidFill = col_
+    rv.set_categories(Reference(calc, min_col=CI_(RVC["lab"]), min_row=3, max_row=2 + N_RV))
+    rv.y_axis.numFmt = "$#,##0"
+    rv.y_axis.majorGridlines = None
+    rv.x_axis.tickLblSkip = 2
+    style_chart(rv, "QCRFS revenue against entitlement (USD per month)", 27.4, 8.4)
+    dash.add_chart(rv, "B45")
+
+    # ---- top contracts and invoice status
+    section(63, "Contracts: top invoiced and invoice status (sheet Invoice _Info)")
     ch1 = BarChart()
     ch1.type, ch1.style, ch1.legend = "bar", 10, None
     ch1.add_data(Reference(calc, min_col=CI_(TOPC["val"]), min_row=2, max_row=10), titles_from_data=True)
     ch1.set_categories(Reference(calc, min_col=CI_(TOPC["name"]), min_row=3, max_row=10))
     ch1.series[0].graphicalProperties.solidFill = INDIGO
     ch1.x_axis.scaling.orientation = "maxMin"
-    ch1.x_axis.delete = ch1.y_axis.delete = False
     ch1.y_axis.numFmt = "$#,##0"
     ch1.y_axis.majorGridlines = None
     ch1.gapWidth = 60
-    chart_title(ch1, "Top 8 contracts, invoiced (USD)")
-    ch1.width, ch1.height = 15.4, 8.4
-    dash.add_chart(ch1, "B11")
+    style_chart(ch1, "Top 8 contracts, invoiced (USD)", 15.4, 8.4)
+    dash.add_chart(ch1, "B64")
     pal = [INDIGO, "D9A441", PURPLE, "B8C4C2", "2F8F6B"]
 
     def donut(lab_col, val_col, r1, r2, title, anchor):
@@ -1498,32 +1918,33 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
             pt.graphicalProperties.solidFill = pal[i % len(pal)]
             d.series[0].dPt.append(pt)
         d.legend.position = "b"
+        d.legend.overlay = False
         chart_title(d, title)
+        d.roundedCorners = False
         d.width, d.height = 11.8, 8.4
         dash.add_chart(d, anchor)
-    donut(SDI["lab"], SDI["val"], 3, 6, "Invoiced by status (USD)", "H11")
-    section(28, "Payment orders (sheet Invoice_DB)")
-    dtile(2, 29, "TOTAL INVOICED (orders)", f'={S["g_inv"]}', f'={S["g_n"]}&" payment orders"')
-    dtile(5, 29, "PAID", f'={S["g_paid"]}', f'={S["g_npaid"]}&" orders paid  |  "&{pct(S["g_paid"], S["g_inv"])}&" of invoiced"')
-    dtile(8, 29, "UNPAID", f'={S["g_unpaid"]}', f'={pct(S["g_unpaid"], S["g_inv"])}&" of invoiced"')
-    dtile(11, 29, "NOT LINKED TO A CONTRACT", f'={S["g_oth"]}', f'={S["g_noth"]}&" orders ("&{pct(S["g_oth"], S["g_inv"])}&" of invoiced, included above)"')
-    section(33, "Invoiced and paid per period")
+    donut(SDI["lab"], SDI["val"], 3, 6, "Invoiced by status (USD)", "H64")
+
+    # ---- payment orders
+    section(82, "Payment orders (sheet Invoice_DB)")
+    dtile(2, 83, "TOTAL INVOICED (orders)", f'={S["g_inv"]}', f'={S["g_n"]}&" payment orders"')
+    dtile(5, 83, "PAID", f'={S["g_paid"]}', f'={S["g_npaid"]}&" orders paid  |  rate of the payment date"')
+    dtile(8, 83, "UNPAID", f'={S["g_unpaid"]}', f'={pct(S["g_unpaid"], S["g_inv"])}&" of invoiced"')
+    dtile(11, 83, "NOT LINKED TO A CONTRACT", f'={S["g_oth"]}', f'={S["g_noth"]}&" orders ("&{pct(S["g_oth"], S["g_inv"])}&" of invoiced, included above)"')
+    section(87, "Invoiced and paid per period")
     ch2 = BarChart()
     ch2.type, ch2.style, ch2.grouping = "col", 10, "clustered"
     for k, colr in (("inv", INDIGO), ("paid", "A9C5BF")):
         ch2.add_data(Reference(calc, min_col=CI_(P[k]), min_row=2, max_row=26), titles_from_data=True)
     ch2.set_categories(Reference(calc, min_col=CI_(P["lab"]), min_row=3, max_row=26))
     ch2.series[0].graphicalProperties.solidFill, ch2.series[1].graphicalProperties.solidFill = INDIGO, "A9C5BF"
-    ch2.x_axis.delete = ch2.y_axis.delete = False
     ch2.y_axis.numFmt = "$#,##0"
     ch2.y_axis.majorGridlines = None
-    ch2.legend.position = "b"
     ch2.gapWidth = 60
-    chart_title(ch2, "Invoiced vs paid by period (USD)")
-    ch2.width, ch2.height = 15.4, 8.4
-    dash.add_chart(ch2, "B34")
+    style_chart(ch2, "Invoiced vs paid by period (USD)", 15.4, 8.4)
+    dash.add_chart(ch2, "B88")
     ln = LineChart()
-    ln.style, ln.legend = 10, None
+    ln.style = 10
     for k_ in ("cinv", "cpaid"):
         ln.add_data(Reference(calc, min_col=CI_(P[k_]), min_row=2, max_row=26), titles_from_data=True)
     ln.set_categories(Reference(calc, min_col=CI_(P["lab"]), min_row=3, max_row=26))
@@ -1531,13 +1952,10 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         sr_.graphicalProperties.line.solidFill = col_
         sr_.graphicalProperties.line.width = 22000
         sr_.smooth = False
-    ln.legend = ln.legend
-    ln.x_axis.delete = ln.y_axis.delete = False
     ln.y_axis.numFmt = "$#,##0"
     ln.y_axis.majorGridlines = None
-    chart_title(ln, "Cumulative invoiced (green) vs paid (gold), USD")
-    ln.width, ln.height = 11.6, 8.4
-    dash.add_chart(ln, "H34")
+    style_chart(ln, "Cumulative invoiced and paid (USD)", 11.6, 8.4)
+    dash.add_chart(ln, "H88")
     dash.sheet_view.zoomScale = 90
 
     # ---------------- Guide ---------------- #
@@ -1559,6 +1977,10 @@ def build(src, status_path, db_path, rates_path, amend_path, dst, test_values=Fa
         ("USD amounts", "Contracts in Contract_Info: USD = amount x (USD_Equvalent / Contract_Amount) of that contract, for invoices, payments and payment orders of the contract alike, so invoices and payments use the same rate. Amendments use their own USD value (Value / Exchange_Rate for IRR, Value x Exchange_Rate for EUR). Only contracts that are not in Contract_Info, and payment orders that belong to no contract, use the Rates sheet (EUR x '€ to $', IRR / USD reporting rate, quarter of the date)."),
         ("Amendments and finish date", "Sheet Amendments holds the amend table (paste values from A1; columns R:W are formulas). Price: Price Increase / Decrease rows in the contract currency are added to the original price. Time: Month/Day (Year) extensions of type 'Amend' are added to Finish_Date of Contract_Info (EDATE for months, then days). Time extensions written as Variations are not counted unless Settings E11 is Yes."),
         ("Retentions", "SSO retention = payment orders of the contract whose description contains the keyword in Settings E12; GPG retention = keyword in E13. Amounts are the 'amount payable' of those orders; total outstanding = unpaid invoices + the part of these orders that is not Paid yet."),
+        ("Contract Card: charts", "Left: invoiced and paid per month with the monthly budget. Right: cumulative invoiced and paid against the cumulative budget and the contract ceiling; the ceiling is the original price plus every price amendment from its issue date. A red diamond marks every month in which the cumulative invoiced amount is above the cumulative budget; the line under the charts says since when, and by how much, invoiced or paid is above budget. Invoices without a date and payment on account are not in the charts (see the note under them). Budget is entered in the sheet Budget (USD, one row per contract, one column per month); empty is fine."),
+        ("Dashboard: contract types", "DCC and OPEX come from the column DCC/OPEX of Contract_Info. Contract value includes amendments. Unpaid includes Treasury. The status list (Settings, columns X:Y) is filled from Contract_Info and can be edited."),
+        ("Revenue", "Sheet Revenue: monthly QCRFS revenue, entitlement and production (USD, USD, bbl). Empty until filled; the dashboard tiles and the chart pick the data up as soon as it is typed."),
+        ("Payments and exchange rates", "Payments are converted with the rate of the quarter of the payment date (advance payment date or date of last payment; if the report has none, the invoice date). Payments dated before the first row of the Rates sheet use the contract's own rate from Contract_Info, otherwise the first Rates row. Invoices keep their own rate. Unpaid is worked out in the contract currency and then converted, so exchange-rate movements do not leave a false unpaid balance. Rate date mode and USD rate column: Settings E7:E8."),
         ("Replacing the data", None),
         ("Rates", "Paste the new quarterly rate table over the sheet Rates from A1 (same column titles: Start, IRR, €-Nima, €-Market, $-Nima, $-Market). Dates before the first quarter use the first row, dates after the last use the last row."),
         ("Invoice _Info (Status report)", "Paste the 'Status' sheet of the new Invoicing Status report over this sheet, same layout (cell A1). Keep the rates in AA1:AB2. Columns are read through the names i_* (Formulas > Name Manager), so a different layout only needs those names changed."),
